@@ -4,6 +4,7 @@ import { getFishVoiceConfiguration } from "./fish-config";
 import type { TeacherId } from "./teachers";
 
 const maximumAudioBytes = 12 * 1024 * 1024;
+const voiceRequestTimeoutMs = 240_000;
 
 export class VoiceProviderError extends Error {
   constructor(
@@ -60,6 +61,15 @@ export function classifyFishProviderError(
       503,
       "VOICE_PROVIDER_AUTH",
       "Fish Audio rejected the API key. Check FISH_API_KEY and account access.",
+      status,
+      detail,
+    );
+  }
+  if (status === 403) {
+    return new VoiceProviderError(
+      503,
+      "VOICE_PROVIDER_PERMISSION",
+      "Fish Audio denied access to the configured model or voice reference. Check the account and model permissions.",
       status,
       detail,
     );
@@ -155,32 +165,189 @@ async function readAudioBody(response: Response) {
   return audio;
 }
 
-function splitFishText(text: string, maximumLength = 600) {
-  const normalized = text.trim();
-  if (normalized.length <= maximumLength) return [normalized];
+function limitAudioSize(
+  body: ReadableStream<Uint8Array>,
+  callerSignal: AbortSignal | undefined,
+  timeoutSignal: AbortSignal,
+) {
+  const reader = body.getReader();
+  let totalBytes = 0;
+  let cancelled = callerSignal?.aborted ?? false;
+  let timedOut = timeoutSignal.aborted;
 
-  const chunks: string[] = [];
-  let remaining = normalized;
-  while (remaining.length > maximumLength) {
-    const window = remaining.slice(0, maximumLength);
-    const sentenceBreak = Math.max(
-      window.lastIndexOf(". "),
-      window.lastIndexOf("? "),
-      window.lastIndexOf("! "),
-      window.lastIndexOf("\n"),
-    );
-    const breakIndex = sentenceBreak > maximumLength * 0.55
-      ? sentenceBreak + 1
-      : window.lastIndexOf(" ");
-    const end = breakIndex > 0 ? breakIndex : maximumLength;
-    chunks.push(remaining.slice(0, end).trim());
-    remaining = remaining.slice(end).trim();
-  }
-  if (remaining) chunks.push(remaining);
-  return chunks;
+  const removeAbortListeners = () => {
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+    timeoutSignal.removeEventListener("abort", onTimeout);
+  };
+  const onCallerAbort = () => {
+    cancelled = true;
+    removeAbortListeners();
+    void reader.cancel(callerSignal?.reason).catch(() => undefined);
+  };
+  const onTimeout = () => {
+    timedOut = true;
+    removeAbortListeners();
+    void reader.cancel(timeoutSignal.reason).catch(() => undefined);
+  };
+  callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  timeoutSignal.addEventListener("abort", onTimeout, { once: true });
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        if (cancelled) {
+          removeAbortListeners();
+          controller.close();
+          return;
+        }
+        if (timedOut) {
+          removeAbortListeners();
+          controller.error(new VoiceProviderError(
+            504,
+            "VOICE_PROVIDER_TIMEOUT",
+            "Fish Audio took too long to finish the voice audio.",
+          ));
+          return;
+        }
+        const { done, value } = await reader.read();
+        if (cancelled || callerSignal?.aborted) {
+          removeAbortListeners();
+          controller.close();
+          return;
+        }
+        if (timedOut || timeoutSignal.aborted) {
+          removeAbortListeners();
+          controller.error(new VoiceProviderError(
+            504,
+            "VOICE_PROVIDER_TIMEOUT",
+            "Fish Audio took too long to finish the voice audio.",
+          ));
+          return;
+        }
+        if (done) {
+          removeAbortListeners();
+          controller.close();
+          return;
+        }
+        totalBytes += value.byteLength;
+        if (totalBytes > maximumAudioBytes) {
+          await reader.cancel();
+          removeAbortListeners();
+          controller.error(new VoiceProviderError(
+            502,
+            "VOICE_RESPONSE_INVALID",
+            "Fish Audio returned an audio file that is too large.",
+          ));
+          return;
+        }
+        controller.enqueue(value);
+      } catch (error) {
+        if (cancelled || callerSignal?.aborted) {
+          removeAbortListeners();
+          controller.close();
+          return;
+        }
+        if (timedOut || timeoutSignal.aborted) {
+          removeAbortListeners();
+          controller.error(new VoiceProviderError(
+            504,
+            "VOICE_PROVIDER_TIMEOUT",
+            "Fish Audio took too long to finish the voice audio.",
+          ));
+          return;
+        }
+        removeAbortListeners();
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      removeAbortListeners();
+      return reader.cancel(reason);
+    },
+  });
 }
 
-export async function synthesizeTeacherVoice(teacherId: TeacherId, text: string) {
+async function requestFishAudio(
+  text: string,
+  teacherName: string,
+  referenceId: string,
+  apiKey: string,
+  model: string,
+  signal?: AbortSignal,
+) {
+  let response: Response;
+  const timeoutSignal = AbortSignal.timeout(voiceRequestTimeoutMs);
+  const requestSignal = AbortSignal.any([
+    signal ?? new AbortController().signal,
+    timeoutSignal,
+  ]);
+  try {
+    response = await fetch("https://api.fish.audio/v1/tts", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        model,
+      },
+      body: JSON.stringify({
+        text,
+        reference_id: referenceId,
+        format: "mp3",
+        latency: "low",
+      }),
+      cache: "no-store",
+      signal: requestSignal,
+    });
+  } catch (error) {
+    if (
+      (error instanceof Error || error instanceof DOMException) &&
+      error.name === "TimeoutError"
+    ) {
+      throw new VoiceProviderError(
+        504,
+        "VOICE_PROVIDER_TIMEOUT",
+        "Fish Audio took too long to start the audio stream.",
+      );
+    }
+    if (signal?.aborted) throw error;
+    throw new VoiceProviderError(
+      503,
+      "VOICE_PROVIDER_UNAVAILABLE",
+      "Fish Audio could not be reached. Retry the audio in a moment.",
+    );
+  }
+
+  if (!response.ok) {
+    const providerError = await getFishProviderError(response);
+    console.error("Fish Audio TTS request failed:", {
+      httpStatus: response.status,
+      teacher: teacherName,
+      providerError: {
+        code: providerError?.reason ?? providerError?.message ?? "not_provided",
+      },
+    });
+    throw classifyFishProviderError(response.status, teacherName, providerError);
+  }
+
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (!contentType.startsWith("audio/")) {
+    throw new VoiceProviderError(
+      502,
+      "VOICE_RESPONSE_INVALID",
+      "Fish Audio returned an unexpected audio response.",
+    );
+  }
+  if (!response.body) {
+    throw new VoiceProviderError(
+      502,
+      "VOICE_RESPONSE_INVALID",
+      "Fish Audio returned no audio.",
+    );
+  }
+  return limitAudioSize(response.body, signal, timeoutSignal);
+}
+
+function getVoiceRequestConfiguration(teacherId: TeacherId, text: string) {
   const cleanText = text.trim();
   if (!cleanText) {
     throw new VoiceProviderError(
@@ -193,6 +360,7 @@ export async function synthesizeTeacherVoice(teacherId: TeacherId, text: string)
   const apiKey = process.env.FISH_API_KEY?.trim();
   const model = process.env.FISH_MODEL?.trim() || "s3-pro-free";
   const profile = getFishVoiceConfiguration(teacherId);
+  const referenceId = profile.referenceId;
 
   if (!apiKey) {
     throw new VoiceProviderError(
@@ -201,7 +369,7 @@ export async function synthesizeTeacherVoice(teacherId: TeacherId, text: string)
       "Fish Audio voice is not configured. Set FISH_API_KEY.",
     );
   }
-  if (!profile.referenceId) {
+  if (!referenceId) {
     throw new VoiceProviderError(
       503,
       "VOICE_NOT_CONFIGURED",
@@ -209,79 +377,30 @@ export async function synthesizeTeacherVoice(teacherId: TeacherId, text: string)
     );
   }
 
-  const chunks = splitFishText(cleanText);
-  const audioChunks: Uint8Array[] = [];
+  return { cleanText, profile, referenceId, apiKey, model };
+}
 
-  for (const [chunkIndex, chunk] of chunks.entries()) {
-    let response: Response;
-    try {
-      response = await fetch("https://api.fish.audio/v1/tts", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          model,
-        },
-        body: JSON.stringify({
-          text: chunk,
-          reference_id: profile.referenceId,
-          format: "mp3",
-        }),
-        cache: "no-store",
-        signal: AbortSignal.timeout(90_000),
-      });
-    } catch (error) {
-      if (
-        (error instanceof Error || error instanceof DOMException) &&
-        error.name === "TimeoutError"
-      ) {
-        throw new VoiceProviderError(
-          504,
-          "VOICE_PROVIDER_TIMEOUT",
-          `Fish Audio took too long to create lesson chunk ${chunkIndex + 1}.`,
-        );
-      }
-      throw new VoiceProviderError(
-        503,
-        "VOICE_PROVIDER_UNAVAILABLE",
-        "Fish Audio could not be reached. Try again or use browser speech.",
-      );
-    }
+export async function synthesizeTeacherVoiceStream(
+  teacherId: TeacherId,
+  text: string,
+  signal?: AbortSignal,
+) {
+  const { cleanText, profile, referenceId, apiKey, model } =
+    getVoiceRequestConfiguration(teacherId, text);
 
-    if (!response.ok) {
-      const providerError = await getFishProviderError(response);
-      console.error("Fish Audio TTS request failed:", {
-        httpStatus: response.status,
-        teacher: profile.name,
-        chunk: chunkIndex + 1,
-        providerError: {
-          code: providerError?.reason ?? providerError?.message ?? "not_provided",
-        },
-      });
-      throw classifyFishProviderError(
-        response.status,
-        profile.name,
-        providerError,
-      );
-    }
+  return requestFishAudio(
+    cleanText,
+    profile.name,
+    referenceId,
+    apiKey,
+    model,
+    signal,
+  );
+}
 
-    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-    if (!contentType.startsWith("audio/")) {
-      throw new VoiceProviderError(
-        502,
-        "VOICE_RESPONSE_INVALID",
-        "Fish Audio returned an unexpected audio response.",
-      );
-    }
-    audioChunks.push(await readAudioBody(response));
-  }
-
-  const combinedLength = audioChunks.reduce((total, chunk) => total + chunk.byteLength, 0);
-  const combinedAudio = new Uint8Array(combinedLength);
-  let offset = 0;
-  for (const chunk of audioChunks) {
-    combinedAudio.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return combinedAudio;
+export async function synthesizeTeacherVoice(teacherId: TeacherId, text: string) {
+  const stream = await synthesizeTeacherVoiceStream(teacherId, text);
+  return readAudioBody(new Response(stream, {
+    headers: { "Content-Type": "audio/mpeg" },
+  }));
 }

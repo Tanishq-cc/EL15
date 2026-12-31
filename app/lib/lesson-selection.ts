@@ -4,6 +4,7 @@ import { ExplainResponseSchema, type ExplainResponse } from "./ai-schemas";
 export const lessonSelectionStorageKey = "eli5-lesson-selection";
 export const teachBackAnswerStorageKey = "eli5-teachback-answer";
 export const generatedLessonStorageKey = "eli5-generated-lesson";
+export const studyWeakConceptsStorageKey = "eli5-study-weak-concepts";
 export const lessonStorageUnavailable = "__lesson_session_storage_unavailable__";
 
 export type AngerLevel = 1 | 2 | 3;

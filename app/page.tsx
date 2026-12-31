@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  useEffect,
   useState,
   useSyncExternalStore,
   type FormEvent,
@@ -34,6 +35,8 @@ import {
 } from "./lib/lesson-selection";
 import { teachers, type Teacher, type TeacherId } from "./lib/teachers";
 import { beginNamedLearningSession } from "./lib/learning-storage";
+import { prefetchLesson } from "./lib/lesson-client";
+import { getTeacherAudio } from "./lib/teacher-audio-client";
 
 const steps = [
   {
@@ -152,6 +155,23 @@ export default function Home() {
   const selectedTeacherId = teacherOverride ?? savedSelection?.teacherId ?? null;
   const angerLevel = angerLevelOverride ?? savedSelection?.angerLevel ?? 2;
   const selectedTeacher = teachers.find((teacher) => teacher.id === selectedTeacherId);
+
+  useEffect(() => {
+    if (!submittedTopic || submittedTopic !== topic || !selectedTeacher) return;
+
+    void getTeacherAudio(
+      selectedTeacher.id,
+      angerLevel,
+      selectedTeacher.lessonDialogue[angerLevel - 1],
+    ).catch(() => undefined);
+    void prefetchLesson({
+      topic: submittedTopic,
+      teacherId: selectedTeacher.id,
+      angerLevel,
+    }).catch(() => {
+      // The lesson page will show the generation error if the user continues.
+    });
+  }, [angerLevel, selectedTeacher, submittedTopic, topic]);
 
   function selectTeacher(teacherId: TeacherId) {
     setTeacherOverride(teacherId);
@@ -307,7 +327,7 @@ export default function Home() {
               Find my teacher <ArrowRight size={18} />
             </button>
           </form>
-          <div className="topic-hint"><Sparkles size={14} /> Try: compound interest, black holes, or why taxes exist</div>
+          <div className="topic-hint"><Sparkles size={14} /> Any topic or question — try compound interest, black holes, or Rust&apos;s borrow checker</div>
         </div>
 
         <div className="hero-art" aria-label="Meet your extremely patient professor">

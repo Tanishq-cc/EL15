@@ -7,8 +7,15 @@ import type {
   LearningAttempt,
   LearningProfile,
   MasteryLevel,
+  RevisionCardProgress,
   TopicProgress,
 } from "./learning-types";
+import {
+  ClassroomConversationSchema,
+  type ClassroomConversation,
+  type RevisionCard,
+} from "./ai-schemas";
+import { isValidConceptDiagram, isValidSmartGraph } from "./visual-validation";
 import {
   buildGamificationProfile,
   calculateAttemptXp,
@@ -23,6 +30,7 @@ type LearningDocument = {
   studentName?: string;
   attempts?: LearningAttempt[];
   conceptProgress: ConceptProgress[];
+  revisionCards?: RevisionCardProgress[];
   updatedAt: string;
   gamification?: GamificationDocument;
 };
@@ -33,10 +41,16 @@ type LearningAttemptDocument = LearningAttempt & {
   studentName: string;
 };
 
+type ClassroomConversationDocument = ClassroomConversation & {
+  _id: string;
+  studentKeyHash: string;
+};
+
 type LearningCollections = {
   client: MongoClient;
   profiles: Collection<LearningDocument>;
   attempts: Collection<LearningAttemptDocument>;
+  conversations: Collection<ClassroomConversationDocument>;
 };
 
 let collectionsPromise: Promise<LearningCollections> | undefined;
@@ -55,6 +69,7 @@ function getCollections() {
     const database = client.db(process.env.MONGODB_DB?.trim() || "eli5_angry");
     const profiles = database.collection<LearningDocument>("learning_profiles");
     const attempts = database.collection<LearningAttemptDocument>("learning_attempts");
+    const conversations = database.collection<ClassroomConversationDocument>("classroom_conversations");
     await Promise.all([
       profiles.createIndex({ studentKeyHash: 1 }, { unique: true }),
       attempts.createIndex(
@@ -65,8 +80,9 @@ function getCollections() {
         },
       ),
       attempts.createIndex({ studentKeyHash: 1, createdAt: -1 }),
+      conversations.createIndex({ studentKeyHash: 1, updatedAt: -1 }),
     ]);
-    return { client, profiles, attempts };
+    return { client, profiles, attempts, conversations };
   })().catch((error: unknown) => {
     collectionsPromise = undefined;
     throw error;
@@ -454,5 +470,227 @@ export async function deleteLearningDocument(studentKey: string) {
   await Promise.all([
     connected.profiles.deleteOne({ studentKeyHash }),
     connected.attempts.deleteMany({ studentKeyHash }),
+    connected.conversations.deleteMany({ studentKeyHash }),
   ]);
+}
+
+function classroomConversationDocumentId(studentKeyHash: string, conversationId: string) {
+  return createHash("sha256")
+    .update(`${studentKeyHash}:${conversationId}`)
+    .digest("hex");
+}
+
+function validateClassroomConversation(value: unknown) {
+  const parsed = ClassroomConversationSchema.safeParse(value);
+  if (!parsed.success) throw new Error("A saved classroom conversation is invalid.");
+  const lessonConceptIds = new Set(
+    parsed.data.originalLessonContext.concepts.map((concept) => concept.id),
+  );
+  for (const turn of parsed.data.turns) {
+    if (turn.relatedConceptIds.some((id) => !lessonConceptIds.has(id))) {
+      throw new Error("A saved conversation references an unknown lesson concept.");
+    }
+    if (turn.conceptSignals?.some((signal) => !lessonConceptIds.has(signal.conceptId))) {
+      throw new Error("A saved conversation contains an unknown learning signal.");
+    }
+    if (turn.graph && !isValidSmartGraph(turn.graph)) {
+      throw new Error("A saved conversation contains an invalid graph.");
+    }
+    if (turn.diagram && !isValidConceptDiagram(turn.diagram)) {
+      throw new Error("A saved conversation contains an invalid diagram.");
+    }
+  }
+  return parsed.data;
+}
+
+export async function getClassroomConversations(studentKey: string) {
+  const collections = getCollections();
+  if (!collections) throw new Error("Learning storage is not configured.");
+  const studentKeyHash = getStudentKeyHash(studentKey);
+  const documents = await (await collections).conversations
+    .find({ studentKeyHash })
+    .sort({ updatedAt: -1 })
+    .limit(20)
+    .toArray();
+  return documents.map((document) => {
+    const { _id, studentKeyHash, ...conversation } = document;
+    if (!_id || !studentKeyHash) {
+      throw new Error("A saved classroom conversation is invalid.");
+    }
+    return validateClassroomConversation(conversation);
+  });
+}
+
+export async function saveClassroomConversation(
+  studentKey: string,
+  conversation: ClassroomConversation,
+) {
+  const parsed = validateClassroomConversation(conversation);
+  const collections = getCollections();
+  if (!collections) throw new Error("Learning storage is not configured.");
+  const connected = await collections;
+  const studentKeyHash = getStudentKeyHash(studentKey);
+  const _id = classroomConversationDocumentId(studentKeyHash, parsed.id);
+  const updatedAt = new Date().toISOString();
+  const saved = {
+    ...parsed,
+    updatedAt,
+    _id,
+    studentKeyHash,
+  };
+  const {
+    _id: documentId,
+    studentKeyHash: savedStudentKeyHash,
+    ...fields
+  } = saved;
+  await connected.conversations.updateOne(
+    { _id: documentId, studentKeyHash: savedStudentKeyHash },
+    {
+      $set: fields,
+      $setOnInsert: { _id: documentId },
+    },
+    { upsert: true },
+  );
+  return ClassroomConversationSchema.parse(fields);
+}
+
+export async function deleteClassroomConversation(
+  studentKey: string,
+  conversationId: string,
+) {
+  const collections = getCollections();
+  if (!collections) throw new Error("Learning storage is not configured.");
+  const studentKeyHash = getStudentKeyHash(studentKey);
+  const result = await (await collections).conversations.deleteOne({
+    _id: classroomConversationDocumentId(studentKeyHash, conversationId),
+    studentKeyHash,
+  });
+  return result.deletedCount > 0;
+}
+
+export async function deleteAllClassroomConversations(studentKey: string) {
+  const collections = getCollections();
+  if (!collections) throw new Error("Learning storage is not configured.");
+  const studentKeyHash = getStudentKeyHash(studentKey);
+  const result = await (await collections).conversations.deleteMany({ studentKeyHash });
+  return result.deletedCount;
+}
+
+export async function getRevisionCards(studentKey: string) {
+  const collections = getCollections();
+  if (!collections) throw new Error("Learning storage is not configured.");
+  const document = await (await collections).profiles.findOne({
+    studentKeyHash: getStudentKeyHash(studentKey),
+  });
+  return [...(document?.revisionCards ?? [])].sort((left, right) =>
+    left.dueAt.localeCompare(right.dueAt) || left.createdAt.localeCompare(right.createdAt),
+  );
+}
+
+export async function addRevisionCards(
+  studentKey: string,
+  sourceKey: string,
+  teacherId: RevisionCardProgress["teacherId"],
+  cards: RevisionCard[],
+) {
+  const collections = getCollections();
+  if (!collections) throw new Error("Learning storage is not configured.");
+  const connected = await collections;
+  const studentKeyHash = getStudentKeyHash(studentKey);
+  const existing = await connected.profiles.findOne({ studentKeyHash });
+  const saved = new Map((existing?.revisionCards ?? []).map((card) => [card.id, card]));
+  const now = new Date().toISOString();
+
+  for (const card of cards) {
+    const id = createHash("sha256")
+      .update(`${sourceKey}:${card.id}`)
+      .digest("hex")
+      .slice(0, 32);
+    if (saved.has(id)) continue;
+    saved.set(id, {
+      ...card,
+      id,
+      teacherId,
+      status: "new",
+      intervalDays: 0,
+      dueAt: now,
+      timesReviewed: 0,
+      lastReviewedAt: null,
+      createdAt: now,
+    });
+  }
+
+  const revisionCards = [...saved.values()].slice(-500);
+  await connected.profiles.updateOne(
+    { studentKeyHash },
+    {
+      $set: { studentKeyHash, revisionCards },
+      $setOnInsert: { _id: studentKeyHash },
+    },
+    { upsert: true },
+  );
+  return revisionCards;
+}
+
+export async function reviewRevisionCard(
+  studentKey: string,
+  cardId: string,
+  rating: "known" | "again",
+) {
+  const collections = getCollections();
+  if (!collections) throw new Error("Learning storage is not configured.");
+  const connected = await collections;
+  const studentKeyHash = getStudentKeyHash(studentKey);
+  const existing = await connected.profiles.findOne({ studentKeyHash });
+  const revisionCards = [...(existing?.revisionCards ?? [])];
+  const cardIndex = revisionCards.findIndex((card) => card.id === cardId);
+  if (cardIndex < 0) return null;
+
+  const card = revisionCards[cardIndex];
+  if (!card) return null;
+  const now = new Date();
+  const intervals = [1, 3, 7, 14, 30];
+  const intervalDays = rating === "again"
+    ? 0
+    : intervals.find((interval) => interval > card.intervalDays) ?? 30;
+  const dueAt = new Date(now.getTime() + (
+    rating === "again" ? 10 * 60 * 1000 : intervalDays * 24 * 60 * 60 * 1000
+  )).toISOString();
+  revisionCards[cardIndex] = {
+    ...card,
+    status: rating === "again" ? "needs_revision" : "mastered",
+    intervalDays,
+    dueAt,
+    timesReviewed: card.timesReviewed + 1,
+    lastReviewedAt: now.toISOString(),
+  };
+  await connected.profiles.updateOne(
+    { studentKeyHash },
+    { $set: { revisionCards } },
+  );
+  return revisionCards;
+}
+
+export async function prioritizeRevisionCards(
+  studentKey: string,
+  topic: string,
+  conceptIds: string[],
+) {
+  const collections = getCollections();
+  if (!collections) throw new Error("Learning storage is not configured.");
+  const connected = await collections;
+  const studentKeyHash = getStudentKeyHash(studentKey);
+  const existing = await connected.profiles.findOne({ studentKeyHash });
+  const now = new Date().toISOString();
+  const weakConcepts = new Set(conceptIds);
+  const revisionCards = (existing?.revisionCards ?? []).map((card) =>
+    card.relatedTopic === topic && weakConcepts.has(card.conceptId)
+      ? { ...card, status: "needs_revision" as const, intervalDays: 0, dueAt: now }
+      : card,
+  );
+  await connected.profiles.updateOne(
+    { studentKeyHash },
+    { $set: { revisionCards } },
+  );
+  return revisionCards;
 }

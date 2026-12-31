@@ -103,11 +103,16 @@ export default function LearningDashboardPage() {
             </p>
             <h1 id="dashboard-title">PROGRESS <span>REPORT</span></h1>
           </div>
-          {profile && (
-            <button type="button" className="delete-history-button" onClick={clearHistory} disabled={deleting}>
-              <Trash2 size={14} /> {deleting ? "DELETING..." : "DELETE HISTORY"}
-            </button>
-          )}
+          <div className="dashboard-heading-actions">
+            <Link className="revision-dashboard-link" href="/revision">
+              <RotateCcw size={14} /> REVISION CARDS
+            </Link>
+            {profile && (
+              <button type="button" className="delete-history-button" onClick={clearHistory} disabled={deleting}>
+                <Trash2 size={14} /> {deleting ? "DELETING..." : "DELETE HISTORY"}
+              </button>
+            )}
+          </div>
         </div>
 
         {loading && (

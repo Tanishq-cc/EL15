@@ -1,11 +1,18 @@
 "use client";
 
+import { z } from "zod";
+import {
+  RevisionCardProgressSchema,
+  type RevisionCard,
+} from "./ai-schemas";
 import type { LearningProfile } from "./learning-types";
+import type { TeacherId } from "./teachers";
 
 export const learningStudentKeyStorage = "eli5-learning-student-key";
 const namedProfilesStorage = "eli5-learning-named-profiles";
 const activeStudentKeyStorage = "eli5-active-learning-student-key";
 const lessonStudentNameStorage = "eli5-lesson-student-name";
+const revisionCardAdds = new Map<string, Promise<Awaited<ReturnType<typeof readRevisionCards>>>>();
 
 type LocalNamedProfile = {
   name: string;
@@ -140,6 +147,7 @@ export async function deleteLearningProfile() {
     headers: { "x-eli5-student-key": studentKey },
   });
   if (!response.ok) throw new Error("Learning history could not be deleted.");
+  revisionCardAdds.clear();
   try {
     if (!isStudentKey(localStorage.getItem(activeStudentKeyStorage))) {
       localStorage.removeItem(learningStudentKeyStorage);
@@ -147,4 +155,80 @@ export async function deleteLearningProfile() {
   } catch {
     // The server record was deleted; the local profile can be cleared later.
   }
+}
+
+async function readRevisionCards(response: Response) {
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new Error("Revision cards returned an unreadable response.");
+  }
+  if (!response.ok) {
+    const error = z.object({ error: z.string() }).safeParse(payload);
+    throw new Error(error.success ? error.data.error : "Revision progress could not be saved.");
+  }
+  const parsed = z.object({
+    cards: z.array(RevisionCardProgressSchema),
+  }).strict().safeParse(payload);
+  if (!parsed.success) throw new Error("Revision cards returned an invalid response.");
+  return parsed.data.cards;
+}
+
+function revisionHeaders() {
+  const studentKey = getLearningStudentKey();
+  if (!studentKey) throw new Error("This browser could not access the active learner profile.");
+  return {
+    "Content-Type": "application/json",
+    "x-eli5-student-key": studentKey,
+  };
+}
+
+export async function getRevisionCards() {
+  return readRevisionCards(await fetch("/api/revision", {
+    headers: revisionHeaders(),
+    cache: "no-store",
+  }));
+}
+
+export async function addRevisionCards(
+  sourceKey: string,
+  teacherId: TeacherId,
+  cards: RevisionCard[],
+) {
+  const studentKey = getLearningStudentKey();
+  if (!studentKey) throw new Error("This browser could not access the active learner profile.");
+  const key = `${studentKey}:${sourceKey}`;
+  const current = revisionCardAdds.get(key);
+  if (current) return current;
+
+  const saved = (async () => readRevisionCards(await fetch("/api/revision", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-eli5-student-key": studentKey,
+    },
+    body: JSON.stringify({ action: "add", sourceKey, teacherId, cards }),
+  })))();
+  revisionCardAdds.set(key, saved);
+  saved.catch(() => {
+    if (revisionCardAdds.get(key) === saved) revisionCardAdds.delete(key);
+  });
+  return saved;
+}
+
+export async function reviewRevisionCard(cardId: string, rating: "known" | "again") {
+  return readRevisionCards(await fetch("/api/revision", {
+    method: "POST",
+    headers: revisionHeaders(),
+    body: JSON.stringify({ action: "review", cardId, rating }),
+  }));
+}
+
+export async function prioritizeRevisionCards(topic: string, conceptIds: string[]) {
+  return readRevisionCards(await fetch("/api/revision", {
+    method: "POST",
+    headers: revisionHeaders(),
+    body: JSON.stringify({ action: "prioritize", topic, conceptIds }),
+  }));
 }

@@ -6,7 +6,6 @@ import {
   useSyncExternalStore,
   useRef,
   type CSSProperties,
-  type FormEvent,
 } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -21,20 +20,17 @@ import {
   RotateCcw,
   Sparkles,
   Zap,
-  MessageCircle,
 } from "lucide-react";
 import LearningProgress from "../components/learning-progress";
 import AnimatedTeacher from "../components/animated-teacher";
 import LessonAudioControls from "../components/lesson-audio-controls";
-import TeacherVoiceControls from "../components/teacher-voice-controls";
 import VoiceConversation from "../components/voice-conversation";
+import SmartGraph from "../components/smart-graph";
+import LearningStageNav from "../components/learning-stage-nav";
 import {
-  ExplainResponseSchema,
-  FollowUpResultSchema,
-  type FollowUpResult,
   type ExplainResponse,
 } from "../lib/ai-schemas";
-import { AiRequestError, postAiJson } from "../lib/client-ai";
+import { AiRequestError } from "../lib/client-ai";
 import {
   generatedLessonStorageKey,
   getGeneratedLessonSnapshot,
@@ -48,6 +44,7 @@ import {
 } from "../lib/lesson-selection";
 import { teachers } from "../lib/teachers";
 import { getLearningProfile } from "../lib/learning-storage";
+import { generateLesson } from "../lib/lesson-client";
 import { demoModeStorageKey } from "../components/onboarding-demo";
 
 type LessonPageState =
@@ -85,16 +82,14 @@ export default function LessonPage() {
     getServerLessonSelectionSnapshot,
   );
   const reduceMotion = useReducedMotion();
-  const [isTeacherSpeaking, setIsTeacherSpeaking] = useState(false);
+  const [classroomActivity, setClassroomActivity] = useState<
+    "idle" | "listening" | "processing" | "speaking"
+  >("idle");
   const [variation, setVariation] = useState(0);
   const [completedConcepts, setCompletedConcepts] = useState<string[]>([]);
   const [lessonOverride, setLessonOverride] = useState<ExplainResponse | null>(null);
   const [lessonOverrideVariation, setLessonOverrideVariation] = useState<number | null>(null);
   const [generationError, setGenerationError] = useState<{ key: string; message: string } | null>(null);
-  const [followUpQuestion, setFollowUpQuestion] = useState("");
-  const [followUpResult, setFollowUpResult] = useState<FollowUpResult | null>(null);
-  const [followUpError, setFollowUpError] = useState("");
-  const [isAskingFollowUp, setIsAskingFollowUp] = useState(false);
   const learningProfileRef = useRef<Awaited<ReturnType<typeof getLearningProfile>>>(null);
   const [demoMode, setDemoMode] = useState(false);
   const pageState = getPageState(savedSelection);
@@ -115,11 +110,7 @@ export default function LessonPage() {
     : undefined;
   const lesson = lessonBundle?.lesson;
   const lessonProgress = lesson
-    ? Math.round(
-        ((completedConcepts.length + (followUpResult ? 1 : 0)) /
-          (lesson.concepts.length + 1)) *
-          100,
-      )
+    ? Math.round((completedConcepts.length / lesson.concepts.length) * 100)
     : 0;
   const topic = selection?.topic;
   const teacherId = selection?.teacherId;
@@ -177,26 +168,22 @@ export default function LessonPage() {
 
     void (async () => {
       try {
-        const generated = await postAiJson(
-          "/api/explain",
-          {
-            topic,
-            teacher: teacherId,
-            angerLevel,
-            variation,
-            learningProfile: learningProfileRef.current
-              ? {
-                  averageScore: learningProfileRef.current.averageScore,
-                  strongestTopics: learningProfileRef.current.strongestTopics.map((item) => item.topic),
-                  improvementTopics: learningProfileRef.current.improvementTopics.map((item) => item.topic),
-                  repeatedMisunderstandings: learningProfileRef.current.concepts
-                    .filter((concept) => concept.misunderstoodCount >= 2)
-                    .map((concept) => concept.title),
-                }
-              : undefined,
-          },
-          ExplainResponseSchema,
-        );
+        const generated = await generateLesson({
+          topic,
+          teacher: teacherId,
+          angerLevel,
+          variation,
+          learningProfile: learningProfileRef.current
+            ? {
+                averageScore: learningProfileRef.current.averageScore,
+                strongestTopics: learningProfileRef.current.strongestTopics.map((item) => item.topic),
+                improvementTopics: learningProfileRef.current.improvementTopics.map((item) => item.topic),
+                repeatedMisunderstandings: learningProfileRef.current.concepts
+                  .filter((concept) => concept.misunderstoodCount >= 2)
+                  .map((concept) => concept.title),
+              }
+            : undefined,
+        });
         if (cancelled) return;
         try {
           sessionStorage.setItem(generatedLessonStorageKey, JSON.stringify(generated));
@@ -235,44 +222,8 @@ export default function LessonPage() {
     );
   }
 
-  async function handleFollowUp(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const question = followUpQuestion.trim();
-    if (!question || !selection || !lesson) return;
-
-    setIsAskingFollowUp(true);
-    setFollowUpError("");
-    try {
-      const result = await postAiJson(
-        "/api/follow-up",
-        {
-          topic: selection.topic,
-          teacher: selection.teacherId,
-          angerLevel: selection.angerLevel,
-          originalLessonContext: lesson,
-          contextToken: lessonBundle?.contextToken,
-          question,
-        },
-        FollowUpResultSchema,
-      );
-      setFollowUpResult(result);
-      setFollowUpQuestion("");
-    } catch (error) {
-      setFollowUpError(
-        error instanceof AiRequestError
-          ? error.message
-          : "Couldn't reach the teacher. Try your follow-up again.",
-      );
-    } finally {
-      setIsAskingFollowUp(false);
-    }
-  }
-
   function explainAgain() {
     setGenerationError(null);
-    setFollowUpResult(null);
-    setFollowUpError("");
-    setFollowUpQuestion("");
     setVariation((current) => current + 1);
   }
 
@@ -286,6 +237,7 @@ export default function LessonPage() {
         <Link className="wordmark" href="/" aria-label="ELI5?! home">
           <span>ELI5</span><b>?!</b>
         </Link>
+        <LearningStageNav current="lesson" />
         <Link className="lesson-back-link" href="/#teachers">
           <ArrowLeft size={15} /> CHANGE TEACHER
         </Link>
@@ -353,7 +305,10 @@ export default function LessonPage() {
                 <h1>LESSON <span>IN SESSION</span></h1>
               </div>
               <div className="lesson-toolbar-status">
-                <span className="lesson-topic-pill"><BookOpen size={14} /> {selection.topic}</span>
+                <span className="lesson-topic-pill">
+                  <BookOpen size={14} />
+                  <span className="lesson-topic-label">{selection.topic}</span>
+                </span>
                 <div className="classroom-progress" aria-label={`Lesson progress ${lessonProgress}%`} role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={lessonProgress}>
                   <span style={{ width: `${lessonProgress}%` }} />
                 </div>
@@ -370,13 +325,15 @@ export default function LessonPage() {
                 <div className="profile-portrait">
                   <AnimatedTeacher
                     teacher={teacher}
-                    state={isTeacherSpeaking
-                      ? "talking"
-                      : isAskingFollowUp
+                    state={classroomActivity === "speaking"
+                              ? "talking"
+                      : classroomActivity === "processing"
                         ? "thinking"
-                        : followUpResult
-                          ? "happy"
-                          : "idle"}
+                        : classroomActivity === "listening"
+                          ? "curious"
+                          : completedConcepts.length > 0
+                                    ? "happy"
+                                    : "idle"}
                   />
                   <span>YOUR TEACHER</span>
                   <span className="profile-burst" aria-hidden="true">!</span>
@@ -396,14 +353,14 @@ export default function LessonPage() {
                   </div>
                 </div>
                 <div className={`teacher-speech teacher-speech-level-${selection.angerLevel}`} aria-live="polite">
-                  <span className="speech-label"><Zap size={12} fill="currentColor" /> {followUpResult ? "FOLLOW-UP ANSWER" : variation === 0 ? "TEACHER SAYS" : "NEW ANGLE"}</span>
+                  <span className="speech-label"><Zap size={12} fill="currentColor" /> {variation === 0 ? "TEACHER SAYS" : "NEW ANGLE"}</span>
                   <motion.p
-                    key={`${teacher.id}-${variation}-${selection.angerLevel}-${followUpResult?.speechBubble ?? ""}`}
+                    key={`${teacher.id}-${variation}-${selection.angerLevel}`}
                     initial={reduceMotion ? false : { opacity: 0, y: 5 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.2 }}
                   >
-                    &ldquo;{followUpResult?.speechBubble ?? lesson.teacherDialogue}&rdquo;
+                    &ldquo;{lesson.teacherDialogue}&rdquo;
                   </motion.p>
                 </div>
               </aside>
@@ -427,70 +384,10 @@ export default function LessonPage() {
                     teacherId={teacher.id}
                     teacherColor={teacher.color}
                     angerLevel={selection.angerLevel}
-                    onSpeakingChange={setIsTeacherSpeaking}
+                    onSpeakingChange={(speaking) =>
+                      setClassroomActivity(speaking ? "speaking" : "idle")
+                    }
                   />
-                  <form className="classroom-follow-up" onSubmit={handleFollowUp}>
-                    <label htmlFor="follow-up-question">
-                      <MessageCircle size={15} /> ASK YOUR TEACHER
-                    </label>
-                    <div className="follow-up-input-row">
-                      <input
-                        id="follow-up-question"
-                        value={followUpQuestion}
-                        onChange={(event) => setFollowUpQuestion(event.target.value)}
-                        maxLength={600}
-                        placeholder={`What else do you want ${teacher.name} to explain?`}
-                        disabled={isAskingFollowUp}
-                      />
-                      <button type="submit" disabled={isAskingFollowUp || !followUpQuestion.trim()}>
-                        {isAskingFollowUp
-                          ? <><LoaderCircle className="loading-spinner" size={14} /> THINKING...</>
-                          : <>ASK <ArrowRight size={14} /></>}
-                      </button>
-                    </div>
-                    {followUpError && <p className="selection-error" role="alert">{followUpError}</p>}
-                  </form>
-                  {followUpResult && (
-                    <motion.article
-                      className="follow-up-response"
-                      initial={reduceMotion ? false : { opacity: 0, y: 10, scale: 0.98 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      transition={{ duration: 0.28 }}
-                      aria-live="polite"
-                    >
-                      <div className="follow-up-bubble" style={{ "--teacher-accent": teacher.color } as CSSProperties}>
-                        <span>{teacher.name.toUpperCase()} ANSWERS</span>
-                        <p>&ldquo;{followUpResult.speechBubble}&rdquo;</p>
-                      </div>
-                      <p className="follow-up-answer">{followUpResult.answer}</p>
-                      {followUpResult.relatedConceptIds.length > 0 && (
-                        <div className="follow-up-concepts">
-                          {followUpResult.relatedConceptIds.map((conceptId) => {
-                            const concept = lesson.concepts.find((item) => item.id === conceptId);
-                            return concept ? (
-                              <button
-                                type="button"
-                                key={conceptId}
-                                onClick={() => toggleConcept(conceptId)}
-                              >
-                                {completedConcepts.includes(conceptId) ? <Check size={12} /> : <Sparkles size={12} />}
-                                {concept.title}
-                              </button>
-                            ) : null;
-                          })}
-                        </div>
-                      )}
-                      <TeacherVoiceControls
-                        key={`${teacher.id}-follow-up-${followUpResult.speechBubble}`}
-                        text={[followUpResult.speechBubble, followUpResult.answer].join("\n\n")}
-                        teacherId={teacher.id}
-                        teacherColor={teacher.color}
-                        angerLevel={selection.angerLevel}
-                        label="follow-up answer"
-                        onSpeakingChange={setIsTeacherSpeaking}
-                      />
-                    </motion.article>
-                  )}
                   {lessonBundle && (
                     <VoiceConversation
                       key={`${teacher.id}-${lessonBundle.contextToken}`}
@@ -499,7 +396,11 @@ export default function LessonPage() {
                       topic={selection.topic}
                       lesson={lesson}
                       contextToken={lessonBundle.contextToken}
-                      onSpeakingChange={setIsTeacherSpeaking}
+                      persistent={!demoMode}
+                      onActivityChange={setClassroomActivity}
+                      onSpeakingChange={(speaking) =>
+                        setClassroomActivity(speaking ? "speaking" : "idle")
+                      }
                     />
                   )}
                 </div>
@@ -517,6 +418,19 @@ export default function LessonPage() {
                       <div className="lesson-card-label"><span>01</span> EXPLANATION</div>
                       <p>{lesson.explanation}</p>
                     </article>
+                    {lesson.uncertaintyNote && (
+                      <p className="lesson-uncertainty-note" role="note">
+                        <strong>ACCURACY NOTE</strong> {lesson.uncertaintyNote}
+                      </p>
+                    )}
+                    {lesson.graph && (
+                      <SmartGraph
+                        key={`${selection.topic}-${lesson.graph.title}`}
+                        graph={lesson.graph}
+                        teacher={teacher}
+                        angerLevel={selection.angerLevel}
+                      />
+                    )}
                     <div className="lesson-example-grid">
                       <article className="lesson-example-card analogy-card">
                         <div className="lesson-card-label"><Lightbulb size={14} /> EVERYDAY ANALOGY</div>

@@ -5,6 +5,7 @@ describe("Fish Audio provider error guidance", () => {
   it.each([
     [401, "VOICE_PROVIDER_AUTH"],
     [402, "VOICE_CREDITS_INSUFFICIENT"],
+    [403, "VOICE_PROVIDER_PERMISSION"],
     [400, "VOICE_REQUEST_REJECTED"],
     [422, "VOICE_REQUEST_REJECTED"],
     [429, "VOICE_PROVIDER_RATE_LIMITED"],

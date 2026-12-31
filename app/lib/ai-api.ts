@@ -139,8 +139,11 @@ export async function handleAiPost<TSchema extends z.ZodType>(
   schema: TSchema,
   handler: (input: z.output<TSchema>) => Promise<unknown>,
 ) {
+  const rateLimitStartedAt = performance.now();
+  let rateLimitDuration = 0;
   try {
     const isAllowed = await checkAiRateLimit(request);
+    rateLimitDuration = performance.now() - rateLimitStartedAt;
     if (!isAllowed) {
       throw new ApiRequestError(
         429,
@@ -160,7 +163,14 @@ export async function handleAiPost<TSchema extends z.ZodType>(
       );
     }
 
-    return Response.json(await handler(parsed.data), { headers: noStoreHeaders });
+    const aiStartedAt = performance.now();
+    const result = await handler(parsed.data);
+    const headers = new Headers(noStoreHeaders);
+    headers.set(
+      "Server-Timing",
+      `rate-limit;dur=${rateLimitDuration.toFixed(1)}, ai;dur=${(performance.now() - aiStartedAt).toFixed(1)}`,
+    );
+    return Response.json(result, { headers });
   } catch (error) {
     if (error instanceof ApiRequestError) {
       return errorResponse(error.status, error.code, error.message, error.retryAfterSeconds);

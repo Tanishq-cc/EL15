@@ -8,11 +8,19 @@ vi.mock("@google/genai", () => ({
   },
 }));
 
-import { AiServiceError, explainTopic, gradeAnswer, reteachConcept } from "../app/lib/ai";
+import {
+  AiServiceError,
+  answerFollowUp,
+  explainTopic,
+  generateStudySet,
+  gradeAnswer,
+  reteachConcept,
+} from "../app/lib/ai";
 import {
   ExplainRequestSchema,
   GradeRequestSchema,
   type ExplainRequest,
+  type SmartGraph,
 } from "../app/lib/ai-schemas";
 import { teachers } from "../app/lib/teachers";
 
@@ -30,6 +38,13 @@ function lessonOutput() {
       { id: "attraction", title: "Attraction", detail: "Gravity pulls masses toward each other." },
       { id: "distance", title: "Distance", detail: "Gravity weakens as objects move farther apart." },
     ],
+    suggestedQuestions: [
+      "How does gravity change with distance?",
+      "Why does Earth keep the Moon nearby?",
+      "What would happen if gravity were weaker?",
+    ],
+    clarificationQuestion: null,
+    uncertaintyNote: null,
     comprehensionQuestion: "How does gravity affect the Moon?",
   };
 }
@@ -47,6 +62,124 @@ function gradeOutput(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function followUpOutput(overrides: Record<string, unknown> = {}) {
+  return {
+    answer: "The idea works because each step uses information from the earlier step.",
+    speechBubble: "Watch how the steps connect!",
+    relatedConceptIds: ["attraction"],
+    graph: null,
+    diagram: null,
+    uncertaintyNote: null,
+    conceptSignals: [{ conceptId: "attraction", signal: "neutral" }],
+    ...overrides,
+  };
+}
+
+function smartGraph(overrides: Record<string, unknown> = {}) {
+  return {
+    type: "function",
+    title: "A simple quadratic curve",
+    xAxisLabel: "Input x (illustrative)",
+    yAxisLabel: "Output y = x² (illustrative)",
+    legend: null,
+    dataNature: "illustrative",
+    equation: "y = x²",
+    points: [-3, -2, -1, 0, 1, 2, 3].map((x) => ({ x, y: x * x })),
+    teacherExplanation: "Each input is multiplied by itself to find its output.",
+    interpretation: "The curve rises on both sides of its lowest point.",
+    howToRead: "Choose an x value, then follow the curve to find its matching y value.",
+    ...overrides,
+  };
+}
+
+function chartGraph(type: Exclude<SmartGraph["type"], "function">): SmartGraph {
+  const isPie = type === "pie";
+  const isBar = type === "bar";
+  return {
+    type,
+    title: `Illustrative ${type} example`,
+    xAxisLabel: isPie ? null : isBar ? "Category" : "Input (units)",
+    yAxisLabel: isPie ? null : "Output (units)",
+    legend: null,
+    dataNature: "illustrative",
+    equation: null,
+    points: isPie || isBar
+      ? [{ x: "A", y: 2 }, { x: "B", y: 5 }, { x: "C", y: 3 }]
+      : [{ x: 1, y: 2 }, { x: 2, y: 5 }, { x: 3, y: 3 }],
+    teacherExplanation: "These example values show how to read the chart.",
+    interpretation: "The values change across these example points.",
+    howToRead: "Read a category or input and compare its matching value.",
+  };
+}
+
+function studySetOutput() {
+  return {
+    questions: [
+      {
+        id: "q-mass",
+        type: "multiple-choice",
+        prompt: "What do objects with mass do?",
+        difficulty: "easy",
+        conceptId: "mass",
+        choices: ["Attract one another", "Disappear", "Stop moving", "Become lighter"],
+        answer: "Attract one another",
+        explanation: "The lesson explains that masses attract each other.",
+        applicationQuestion: false,
+      },
+      {
+        id: "q-attraction",
+        type: "true-false",
+        prompt: "Gravity pulls masses toward one another.",
+        difficulty: "medium",
+        conceptId: "attraction",
+        answer: "True",
+        explanation: "Gravity is an attractive force between masses.",
+        applicationQuestion: false,
+      },
+      {
+        id: "q-distance",
+        type: "short-answer",
+        prompt: "What happens to gravity as two objects move farther apart?",
+        difficulty: "hard",
+        conceptId: "distance",
+        answer: "It gets weaker",
+        acceptedAnswers: ["The pull becomes weaker"],
+        explanation: "The lesson says gravity weakens with distance.",
+        applicationQuestion: true,
+      },
+    ],
+    cards: [
+      {
+        id: "card-mass",
+        front: "What is mass?",
+        back: "Mass describes how much matter an object has.",
+        example: "A bowling ball has more mass than a tennis ball.",
+        relatedTopic: "Other topic",
+        conceptId: "mass",
+        difficulty: "easy",
+      },
+      {
+        id: "card-attraction",
+        front: "What does gravity do?",
+        back: "Gravity attracts objects that have mass.",
+        example: null,
+        relatedTopic: "Other topic",
+        conceptId: "attraction",
+        difficulty: "medium",
+      },
+      {
+        id: "card-distance",
+        front: "How does distance affect gravity?",
+        back: "Gravity's pull becomes weaker as distance increases.",
+        example: null,
+        relatedTopic: "Other topic",
+        conceptId: "distance",
+        difficulty: "hard",
+      },
+    ],
+  };
+}
+
 function modelResponse(output: unknown) {
   return { output_text: JSON.stringify(output) };
 }
@@ -59,6 +192,7 @@ const baseExplainRequest: ExplainRequest = {
 
 beforeEach(() => {
   process.env.GEMINI_API_KEY = "test-key";
+  process.env.GEMINI_MODEL = "";
   process.env.LESSON_CONTEXT_SECRET = "test-context-secret";
   create.mockReset();
 });
@@ -84,6 +218,7 @@ describe("lesson generation", () => {
         expect(create.mock.calls[0][0].generation_config).toMatchObject({
           thinking_level: "low",
         });
+        expect(create.mock.calls[0][0].model).toBe("gemini-3.5-flash-lite");
         const prompt = JSON.parse(create.mock.calls[0][0].input);
         expect(prompt.teacher.teacherVoice).toBe(teacher.teachingVoice);
         expect(prompt.angerLevel).toBe(angerLevel);
@@ -109,6 +244,138 @@ describe("lesson generation", () => {
 
     await expect(explainTopic(baseExplainRequest)).rejects.toMatchObject({
       code: "AI_RESPONSE_INVALID",
+    });
+  });
+
+  it("adds a mathematically validated graph when the lesson benefits from one", async () => {
+    create.mockResolvedValueOnce(modelResponse({
+      ...lessonOutput(),
+      graph: smartGraph(),
+    }));
+
+    const result = await explainTopic({ ...baseExplainRequest, topic: "quadratic equations" });
+
+    expect(result.lesson.graph?.type).toBe("function");
+    expect(result.lesson.graph?.dataNature).toBe("illustrative");
+  });
+
+  it("uses matched CSV curriculum prompts and asks Gemini for topics absent from that question bank", async () => {
+    create
+      .mockResolvedValueOnce(modelResponse(lessonOutput()))
+      .mockResolvedValueOnce(modelResponse(lessonOutput()));
+
+    await explainTopic({ ...baseExplainRequest, topic: "Binary search" });
+    await explainTopic({ ...baseExplainRequest, topic: "Rust borrow checker" });
+
+    const matchedPrompt = JSON.parse(create.mock.calls[0][0].input);
+    const freshPrompt = JSON.parse(create.mock.calls[1][0].input);
+    expect(matchedPrompt.curriculumQuestions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ topic: "Binary search" }),
+    ]));
+    expect(freshPrompt.curriculumQuestions).toEqual([]);
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns an explicit clarification prompt for an ambiguous topic", async () => {
+    create.mockResolvedValueOnce(modelResponse({
+      ...lessonOutput(),
+      clarificationQuestion: "Do you mean Java the programming language or the island?",
+    }));
+
+    const result = await explainTopic({ ...baseExplainRequest, topic: "Java" });
+
+    expect(result.lesson.clarificationQuestion).toContain("programming language");
+  });
+
+  it.each(["line", "bar", "pie", "scatter"] as const)(
+    "validates and returns a %s lesson graph",
+    async (type) => {
+      create.mockResolvedValueOnce(modelResponse({
+        ...lessonOutput(),
+        graph: chartGraph(type),
+      }));
+
+      const result = await explainTopic(baseExplainRequest);
+
+      expect(result.lesson.graph?.type).toBe(type);
+    },
+  );
+
+  it("omits a graph for a common word and drops an invalid generated function", async () => {
+    create
+      .mockResolvedValueOnce(modelResponse({ ...lessonOutput(), graph: null }))
+      .mockResolvedValueOnce(modelResponse({
+        ...lessonOutput(),
+        graph: smartGraph({
+          points: [{ x: -2, y: -4 }, { x: 0, y: 0 }, { x: 2, y: 4 }],
+        }),
+      }));
+
+    const commonWord = await explainTopic({ ...baseExplainRequest, topic: "serendipity" });
+    const invalidGraph = await explainTopic({ ...baseExplainRequest, topic: "quadratic equations" });
+
+    expect(commonWord.lesson.graph).toBeUndefined();
+    expect(invalidGraph.lesson.graph).toBeUndefined();
+  });
+
+  describe("context-aware teacher follow-up", () => {
+    for (const teacher of teachers) {
+      it(`keeps ${teacher.id}'s voice and the conversation's learning memory`, async () => {
+        create
+          .mockResolvedValueOnce(modelResponse(lessonOutput()))
+          .mockResolvedValueOnce(modelResponse(followUpOutput()));
+        const generated = await explainTopic({
+          ...baseExplainRequest,
+          teacher: teacher.id,
+          angerLevel: 3,
+        });
+
+        const result = await answerFollowUp({
+          topic: "gravity",
+          teacher: teacher.id,
+          angerLevel: 3,
+          originalLessonContext: generated.lesson,
+          contextToken: generated.contextToken,
+          question: "Can you explain that one more time?",
+          action: "steps",
+          learnerMemory: {
+            repeatedQuestions: ["How does distance affect the pull?"],
+            strugglingConceptIds: ["distance"],
+            understoodConceptIds: ["mass"],
+          },
+          conversationHistory: [
+            { role: "student", text: "What is gravity?" },
+            { role: "teacher", text: "Gravity attracts objects that have mass." },
+          ],
+        });
+
+        const prompt = JSON.parse(create.mock.calls[1][0].input);
+        expect(prompt.teacher.teacherVoice).toBe(teacher.teachingVoice);
+        expect(prompt.angerLevel).toBe(3);
+        expect(prompt.conversationHistory).toHaveLength(2);
+        expect(prompt.learnerMemory.strugglingConceptIds).toEqual(["distance"]);
+        expect(result.conceptSignals).toEqual([
+          { conceptId: "attraction", signal: "neutral" },
+        ]);
+      });
+    }
+
+    it("returns only a mathematically validated graph for a graph action", async () => {
+      create
+        .mockResolvedValueOnce(modelResponse(lessonOutput()))
+        .mockResolvedValueOnce(modelResponse(followUpOutput({ graph: smartGraph() })));
+      const generated = await explainTopic(baseExplainRequest);
+      const answer = await answerFollowUp({
+        topic: "gravity",
+        teacher: "professor",
+        angerLevel: 1,
+        originalLessonContext: generated.lesson,
+        contextToken: generated.contextToken,
+        question: "Show me a graph",
+        action: "graph",
+      });
+
+      expect(answer.graph?.type).toBe("function");
     });
   });
 
@@ -348,5 +615,64 @@ describe("targeted reteaching", () => {
       contextToken: generated.contextToken,
       misunderstoodConceptId: "distance",
     })).rejects.toMatchObject({ code: "AI_RESPONSE_INVALID" });
+  });
+});
+
+describe("challenge and revision generation", () => {
+  it("builds lesson-linked questions and prioritizes cards for concepts needing work", async () => {
+    create
+      .mockResolvedValueOnce(modelResponse(lessonOutput()))
+      .mockResolvedValueOnce(modelResponse(studySetOutput()));
+    const generated = await explainTopic(baseExplainRequest);
+    const studySet = await generateStudySet({
+      topic: "gravity",
+      teacher: "professor",
+      angerLevel: baseExplainRequest.angerLevel,
+      originalLessonContext: generated.lesson,
+      contextToken: generated.contextToken,
+      weakConceptIds: ["distance"],
+      variation: 0,
+    });
+
+    expect(studySet.questions).toHaveLength(3);
+    expect(studySet.cards[0]?.conceptId).toBe("distance");
+    expect(studySet.cards.every((card) => card.relatedTopic === "gravity")).toBe(true);
+    expect(JSON.parse(create.mock.calls[1][0].input).variation).toBe(0);
+    expect(JSON.parse(create.mock.calls[1][0].input).teacher.teacherVoice)
+      .toBe(teachers[0].teachingVoice);
+  });
+
+  it("returns new questions for an explicit retry variation", async () => {
+    create
+      .mockResolvedValueOnce(modelResponse(lessonOutput()))
+      .mockResolvedValueOnce(modelResponse(studySetOutput()))
+      .mockResolvedValueOnce(modelResponse({
+        ...studySetOutput(),
+        questions: studySetOutput().questions.map((question) => ({
+          ...question,
+          id: `${question.id}-retry`,
+          prompt: `Second attempt: ${question.prompt}`,
+        })),
+      }));
+    const generated = await explainTopic(baseExplainRequest);
+    const baseRequest = {
+      topic: "gravity",
+      teacher: "professor" as const,
+      angerLevel: baseExplainRequest.angerLevel,
+      originalLessonContext: generated.lesson,
+      contextToken: generated.contextToken,
+      weakConceptIds: [],
+    };
+    const first = await generateStudySet({ ...baseRequest, variation: 0 });
+    const retry = await generateStudySet({
+      ...baseRequest,
+      variation: 1,
+      previousQuestionPrompts: first.questions.map((question) => question.prompt),
+    });
+
+    expect(retry.questions[0]?.prompt).not.toBe(first.questions[0]?.prompt);
+    expect(JSON.parse(create.mock.calls[2][0].input).variation).toBe(1);
+    expect(JSON.parse(create.mock.calls[2][0].input).previousQuestionPrompts)
+      .toEqual(first.questions.map((question) => question.prompt));
   });
 });

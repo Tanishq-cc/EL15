@@ -38,12 +38,14 @@ import {
   parseGeneratedLesson,
   parseLessonSelection,
   subscribeToLessonSelection,
+  studyWeakConceptsStorageKey,
   teachBackAnswerStorageKey,
   type LessonSelection,
 } from "../lib/lesson-selection";
 import { teachers } from "../lib/teachers";
 import { recordLearningAttempt } from "../lib/learning-storage";
 import { demoModeStorageKey } from "../components/onboarding-demo";
+import LearningStageNav from "../components/learning-stage-nav";
 
 type TeachBackPageState =
   | { status: "loading" }
@@ -203,6 +205,14 @@ export default function TeachBackPage() {
         GradeResultSchema,
       );
       setEvaluation(result);
+      try {
+        sessionStorage.setItem(studyWeakConceptsStorageKey, JSON.stringify({
+          contextToken: lessonBundle.contextToken,
+          conceptIds: result.targetedConcept ? [result.targetedConcept.id] : [],
+        }));
+      } catch {
+        setError("Your answer was checked, but Challenge Mode could not be unlocked in this tab.");
+      }
       const understoodIds = result.score >= 7
         ? lessonBundle.lesson.concepts.map((concept) => concept.id)
         : [];
@@ -378,6 +388,7 @@ export default function TeachBackPage() {
         <Link className="wordmark" href="/" aria-label="ELI5?! home">
           <span>ELI5</span><b>?!</b>
         </Link>
+        <LearningStageNav current="teach-back" />
         <Link className="lesson-back-link" href="/lesson">
           <ArrowLeft size={15} /> BACK TO LESSON
         </Link>
@@ -503,6 +514,16 @@ export default function TeachBackPage() {
                   onTeachMissing={openReteaching}
                   onSpeakingChange={setIsTeacherSpeaking}
                 />
+                <section className="challenge-callout" aria-labelledby="challenge-callout-title">
+                  <div>
+                    <p className="section-kicker"><span>NEXT UP</span> / QUICK CHECK</p>
+                    <h2 id="challenge-callout-title">Ready for the Challenge?</h2>
+                    <p>{teacher.name} has a few questions based on this lesson. Your score helps focus the revision cards.</p>
+                  </div>
+                  <Link className="continue-button" href="/challenge">
+                    START CHALLENGE <ArrowRight size={16} />
+                  </Link>
+                </section>
                 {reteachOpen && evaluation.targetedConcept && (
                   <motion.section
                     className="reteach-card"

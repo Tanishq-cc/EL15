@@ -2,18 +2,24 @@ import type { AngerLevel } from "./lesson-selection";
 import type { TeacherId } from "./teachers";
 
 const maximumCachedRequests = 8;
-const audioRequests = new Map<string, Promise<Blob>>();
+const audioRequests = new Map<string, {
+  controller: AbortController;
+  pending: boolean;
+  promise: Promise<Blob>;
+}>();
 
 async function createAudioRequest(
   teacherId: TeacherId,
   angerLevel: AngerLevel,
   text: string,
+  signal: AbortSignal,
 ) {
   const response = await fetch("/api/voice", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ teacherId, angerLevel, text }),
     cache: "no-store",
+    signal,
   });
 
   if (!response.ok) {
@@ -61,15 +67,37 @@ export function getTeacherAudio(
 ) {
   const cacheKey = JSON.stringify([teacherId, angerLevel, text]);
   const cachedRequest = audioRequests.get(cacheKey);
-  if (cachedRequest) return cachedRequest;
+  if (cachedRequest) return cachedRequest.promise;
 
-  const request = createAudioRequest(teacherId, angerLevel, text);
-  audioRequests.set(cacheKey, request);
+  const controller = new AbortController();
+  const request = createAudioRequest(teacherId, angerLevel, text, controller.signal);
+  const entry = { controller, pending: true, promise: request };
+  audioRequests.set(cacheKey, entry);
+  request.then(
+    () => {
+      entry.pending = false;
+    },
+    () => {
+      entry.pending = false;
+      if (audioRequests.get(cacheKey) === entry) audioRequests.delete(cacheKey);
+    },
+  );
   while (audioRequests.size > maximumCachedRequests) {
     const oldestKey = audioRequests.keys().next().value;
     if (oldestKey === undefined) break;
     audioRequests.delete(oldestKey);
   }
-  request.catch(() => audioRequests.delete(cacheKey));
   return request;
+}
+
+export function cancelTeacherAudio(
+  teacherId: TeacherId,
+  angerLevel: AngerLevel,
+  text: string,
+) {
+  const cacheKey = JSON.stringify([teacherId, angerLevel, text]);
+  const entry = audioRequests.get(cacheKey);
+  if (!entry?.pending) return;
+  entry.controller.abort();
+  audioRequests.delete(cacheKey);
 }

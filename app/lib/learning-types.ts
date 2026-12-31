@@ -69,6 +69,23 @@ export type ConceptProgress = {
   lastSeenAt: string;
 };
 
+export type RevisionCardProgress = {
+  id: string;
+  front: string;
+  back: string;
+  example: string | null;
+  relatedTopic: string;
+  conceptId: string;
+  difficulty: "easy" | "medium" | "hard";
+  teacherId: "professor" | "parent" | "villain" | "coach";
+  status: "new" | "mastered" | "needs_revision";
+  intervalDays: number;
+  dueAt: string;
+  timesReviewed: number;
+  lastReviewedAt: string | null;
+  createdAt: string;
+};
+
 export type LearningProfile = {
   studentKey: string;
   studentName: string | null;

@@ -40,7 +40,7 @@ export default function LearningProgress({
         {concepts.map((concept, index) => {
           const complete = completedConcepts.includes(concept.id);
           return (
-            <li key={concept.id}>
+            <li key={concept.id} id={`concept-${concept.id}`}>
               <button
                 className={`concept-card${complete ? " is-complete" : ""}`}
                 type="button"

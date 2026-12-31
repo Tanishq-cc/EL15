@@ -39,6 +39,22 @@ async function requestFor(status: number) {
 }
 
 describe("safe Gemini provider errors", () => {
+  it("reports rate-limit and AI durations for successful requests", async () => {
+    const response = await handleAiPost(
+      new Request("https://example.test/api/explain", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ topic: "gravity" }),
+      }),
+      requestSchema,
+      async () => ({ ok: true }),
+    );
+
+    expect(response.headers.get("Server-Timing")).toMatch(
+      /^rate-limit;dur=\d+\.\d, ai;dur=\d+\.\d$/,
+    );
+  });
+
   it.each([
     [401, 502, "Gemini rejected the configured API key or model access."],
     [403, 502, "Gemini rejected the configured API key or model access."],

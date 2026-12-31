@@ -7,6 +7,22 @@ import { ArrowRight, Check, Play, RotateCcw, X } from "lucide-react";
 export const onboardingStorageKey = "eli5-onboarding-complete";
 export const demoModeStorageKey = "eli5-demo-mode";
 
+let onboardingCompletedInMemory = false;
+
+function hasCompletedOnboarding() {
+  if (onboardingCompletedInMemory) return true;
+  try {
+    if (localStorage.getItem(onboardingStorageKey) === "true") return true;
+  } catch {
+    // Fall back to the current tab if local storage is unavailable.
+  }
+  try {
+    return sessionStorage.getItem(onboardingStorageKey) === "true";
+  } catch {
+    return false;
+  }
+}
+
 const steps = [
   {
     kicker: "STEP 01",
@@ -46,6 +62,12 @@ export default function OnboardingDemo({
   }, []);
 
   function completeOnboarding() {
+    onboardingCompletedInMemory = true;
+    try {
+      sessionStorage.setItem(onboardingStorageKey, "true");
+    } catch {
+      // The completion is still remembered for this page session.
+    }
     try {
       localStorage.setItem(onboardingStorageKey, "true");
     } catch {
@@ -79,17 +101,10 @@ export default function OnboardingDemo({
   }
 
   useEffect(() => {
-    if (open) return;
-    try {
-      if (localStorage.getItem(onboardingStorageKey) !== "true") {
-        const timer = window.setTimeout(() => setOpen(true), 700);
-        return () => window.clearTimeout(timer);
-      }
-    } catch {
-      const timer = window.setTimeout(() => setOpen(true), 700);
-      return () => window.clearTimeout(timer);
-    }
-  }, [open]);
+    if (hasCompletedOnboarding()) return;
+    const timer = window.setTimeout(() => setOpen(true), 700);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   return (
     <>

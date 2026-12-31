@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { checkVoiceRateLimit, RateLimitStoreUnavailableError } from "../../lib/rate-limit";
-import { VoiceProviderError, synthesizeTeacherVoice } from "../../lib/voice-provider";
+import { VoiceProviderError, synthesizeTeacherVoiceStream } from "../../lib/voice-provider";
 
 export const maxDuration = 300;
 
@@ -102,16 +102,34 @@ export async function POST(request: Request) {
       );
     }
 
-    const audio = await synthesizeTeacherVoice(parsed.data.teacherId, parsed.data.text);
+    const audio = await synthesizeTeacherVoiceStream(
+      parsed.data.teacherId,
+      parsed.data.text,
+      request.signal,
+    );
     return new Response(audio, {
       headers: {
         ...noStoreHeaders,
         "Content-Type": "audio/mpeg",
-        "Content-Length": String(audio.byteLength),
         "X-Content-Type-Options": "nosniff",
       },
     });
   } catch (error) {
+    if (
+      request.signal.aborted ||
+      (
+        typeof error === "object" &&
+        error !== null &&
+        "name" in error &&
+        (error.name === "AbortError" || error.name === "ResponseAborted")
+      )
+    ) {
+      return new Response(null, {
+        status: 499,
+        headers: noStoreHeaders,
+      });
+    }
+
     if (error instanceof VoiceRequestError) {
       return jsonError(error.status, error.code, error.message, error.retryAfterSeconds);
     }
@@ -160,7 +178,7 @@ export async function POST(request: Request) {
     return jsonError(
       500,
       "VOICE_PROVIDER_UNAVAILABLE",
-      "Fish Audio could not complete the voice request. Try browser speech instead.",
+      "Fish Audio could not complete the voice request. Retry the audio in a moment.",
     );
   }
 }

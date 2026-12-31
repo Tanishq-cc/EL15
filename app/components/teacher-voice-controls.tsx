@@ -1,26 +1,18 @@
 "use client";
 
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { LoaderCircle, Pause, Play, RotateCcw, Square, Volume2 } from "lucide-react";
 import type { AngerLevel } from "../lib/lesson-selection";
-import {
-  assignTeacherVoices,
-  formatTeacherSpeechText,
-  getTeacherSpeechStyle,
-} from "../lib/teacher-voices";
-import { getTeacherAudio } from "../lib/teacher-audio-client";
+import { formatTeacherSpeechText } from "../lib/teacher-voices";
+import { cancelTeacherAudio, getTeacherAudio } from "../lib/teacher-audio-client";
 import type { TeacherId } from "../lib/teachers";
 
 type SpeechStatus =
-  | "checking"
   | "ready"
   | "loading"
-  | "unsupported"
   | "speaking"
   | "paused"
-  | "fallback"
   | "error";
-type PlaybackSource = "fish" | "browser" | null;
 
 type TeacherVoiceControlsProps = {
   text: string;
@@ -28,6 +20,7 @@ type TeacherVoiceControlsProps = {
   teacherColor: string;
   angerLevel: AngerLevel;
   label: string;
+  preloading?: boolean;
   onSpeakingChange?: (speaking: boolean) => void;
   className?: string;
 };
@@ -55,64 +48,39 @@ function TeacherVoicePlayer({
   teacherColor,
   angerLevel,
   label,
+  preloading = false,
   onSpeakingChange,
   className,
 }: TeacherVoiceControlsProps) {
-  const [status, setStatus] = useState<SpeechStatus>("checking");
-  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
-  const [source, setSource] = useState<PlaybackSource>(null);
-  const [fallbackReason, setFallbackReason] = useState("");
+  const [status, setStatus] = useState<SpeechStatus>("ready");
+  const [errorMessage, setErrorMessage] = useState("");
   const utteranceId = useRef(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const playbackRate = 1.2;
   const onSpeakingChangeRef = useRef(onSpeakingChange);
+  const readableText = useMemo(
+    () => formatTeacherSpeechText(text, teacherId),
+    [teacherId, text],
+  );
 
   useEffect(() => {
     onSpeakingChangeRef.current = onSpeakingChange;
   }, [onSpeakingChange]);
 
   useEffect(() => {
-    let active = true;
-    let synthesis: SpeechSynthesis | undefined;
-    let updateVoices: (() => void) | undefined;
-
-    queueMicrotask(() => {
-      if (!active) return;
-      if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
-        setStatus("ready");
-        return;
-      }
-
-      synthesis = window.speechSynthesis;
-      updateVoices = () => setVoices(synthesis?.getVoices() ?? []);
-      updateVoices();
-      synthesis.addEventListener("voiceschanged", updateVoices);
-      setStatus("ready");
-    });
-
-    return () => {
-      active = false;
-      if (synthesis && updateVoices) {
-        synthesis.removeEventListener("voiceschanged", updateVoices);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
     return () => {
       utteranceId.current += 1;
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      cancelTeacherAudio(teacherId, angerLevel, readableText);
       audioRef.current?.pause();
       audioRef.current = null;
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       audioUrlRef.current = null;
       onSpeakingChangeRef.current?.(false);
     };
-  }, [text, teacherId, angerLevel]);
+  }, [angerLevel, readableText, teacherId]);
 
-  const selectedVoice = assignTeacherVoices(voices).get(teacherId);
-  const readableText = formatTeacherSpeechText(text, teacherId);
-  const controlsReady = status !== "checking" && Boolean(readableText);
+  const controlsReady = Boolean(readableText);
 
   function releaseAudio() {
     const audio = audioRef.current;
@@ -130,57 +98,13 @@ function TeacherVoicePlayer({
     audioUrlRef.current = null;
   }
 
-  function startBrowserSpeech(id: number, reason: string) {
-    if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
-      setSource(null);
-      setFallbackReason(`${reason} Browser speech is not supported here.`);
-      setStatus("unsupported");
-      onSpeakingChangeRef.current?.(false);
-      return;
-    }
-
+  function reportFishAudioError(id: number, reason: string) {
+    if (utteranceId.current !== id) return;
+    cancelTeacherAudio(teacherId, angerLevel, readableText);
     releaseAudio();
-    const synthesis = window.speechSynthesis;
-    synthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(readableText);
-    if (selectedVoice) {
-      utterance.voice = selectedVoice;
-      utterance.lang = selectedVoice.lang;
-    }
-
-    const style = getTeacherSpeechStyle(teacherId, angerLevel);
-    utterance.rate = style.rate;
-    utterance.pitch = style.pitch;
-    utterance.volume = style.volume;
-    utterance.onstart = () => {
-      if (utteranceId.current !== id) return;
-      setSource("browser");
-      setStatus("speaking");
-      onSpeakingChangeRef.current?.(true);
-    };
-    utterance.onend = () => {
-      if (utteranceId.current !== id) return;
-      setSource(null);
-      setStatus("fallback");
-      onSpeakingChangeRef.current?.(false);
-    };
-    utterance.onerror = (event) => {
-      if (utteranceId.current !== id) return;
-      setSource(null);
-      setStatus(event.error === "canceled" ? "ready" : "error");
-      onSpeakingChangeRef.current?.(false);
-    };
-
-    try {
-      setSource("browser");
-      setFallbackReason(reason);
-      setStatus("fallback");
-      synthesis.speak(utterance);
-    } catch {
-      setSource(null);
-      setStatus("error");
-      onSpeakingChangeRef.current?.(false);
-    }
+    setErrorMessage(reason);
+    setStatus("error");
+    onSpeakingChangeRef.current?.(false);
   }
 
   async function playFromBeginning() {
@@ -188,11 +112,10 @@ function TeacherVoicePlayer({
 
     utteranceId.current += 1;
     const currentUtteranceId = utteranceId.current;
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+
     releaseAudio();
     onSpeakingChangeRef.current?.(false);
-    setSource(null);
-    setFallbackReason("");
+    setErrorMessage("");
     setStatus("loading");
 
     try {
@@ -202,8 +125,9 @@ function TeacherVoicePlayer({
       const audioUrl = URL.createObjectURL(audioBlob);
       audioUrlRef.current = audioUrl;
       const audio = new Audio(audioUrl);
+      audio.playbackRate = playbackRate;
+      audio.preservesPitch = true;
       audioRef.current = audio;
-      setSource("fish");
 
       audio.onplay = () => {
         if (utteranceId.current !== currentUtteranceId) return;
@@ -218,13 +142,15 @@ function TeacherVoicePlayer({
       audio.onended = () => {
         if (utteranceId.current !== currentUtteranceId) return;
         releaseAudio();
-        setSource(null);
         setStatus("ready");
         onSpeakingChangeRef.current?.(false);
       };
       audio.onerror = () => {
         if (utteranceId.current !== currentUtteranceId) return;
-        startBrowserSpeech(currentUtteranceId, "AI voice audio could not be played.");
+        reportFishAudioError(
+          currentUtteranceId,
+          "Fish Audio could not play the complete audio. Retry playback.",
+        );
       };
 
       await audio.play();
@@ -232,43 +158,27 @@ function TeacherVoicePlayer({
       if (utteranceId.current !== currentUtteranceId) return;
       const reason = error instanceof Error
         ? error.message
-        : "AI voice generation failed.";
-      startBrowserSpeech(currentUtteranceId, reason);
+        : "Fish Audio could not generate the lesson audio.";
+      reportFishAudioError(currentUtteranceId, reason);
     }
   }
 
   function pause() {
-    if (source === "fish" && audioRef.current) {
-      audioRef.current.pause();
-      return;
-    }
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.pause();
-      setStatus("paused");
-      onSpeakingChangeRef.current?.(false);
-    }
+    audioRef.current?.pause();
   }
 
   function resume() {
-    if (source === "fish" && audioRef.current) {
-      void audioRef.current.play().catch(() => {
-        startBrowserSpeech(utteranceId.current, "AI voice audio could not resume.");
-      });
-      return;
-    }
-    if ("speechSynthesis" in window) {
-      window.speechSynthesis.resume();
-      setStatus("speaking");
-      onSpeakingChangeRef.current?.(true);
-    }
+    void audioRef.current?.play().catch(() => {
+      reportFishAudioError(utteranceId.current, "Fish Audio could not resume playback. Retry the audio.");
+    });
   }
 
   function stop() {
     utteranceId.current += 1;
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    cancelTeacherAudio(teacherId, angerLevel, readableText);
     releaseAudio();
-    setSource(null);
-    setStatus(fallbackReason ? "fallback" : "ready");
+    setErrorMessage("");
+    setStatus("ready");
     onSpeakingChangeRef.current?.(false);
   }
 
@@ -288,23 +198,24 @@ function TeacherVoicePlayer({
         <button type="button" onClick={resume} disabled={status !== "paused"} aria-label={`Resume ${label}`}>
           <Volume2 size={13} /> RESUME
         </button>
-        <button type="button" onClick={stop} disabled={status !== "speaking" && status !== "paused" && status !== "loading"} aria-label={`Stop ${label}`}>
+        <button type="button" onClick={stop} disabled={status !== "speaking" && status !== "paused" && status !== "loading" && !preloading} aria-label={`Stop ${label}`}>
           <Square size={12} fill="currentColor" /> STOP
         </button>
         <button type="button" onClick={playFromBeginning} disabled={!controlsReady || status === "loading"} aria-label={`Replay ${label}`}>
-          <RotateCcw size={13} /> REPLAY
+          <RotateCcw size={13} /> {status === "error" ? "RETRY FISH AUDIO" : "REPLAY"}
         </button>
       </div>
 
-      <p className="voice-status" role="status" aria-live="polite">
-        {status === "checking" && "Preparing voice playback…"}
-        {status === "ready" && `${label} ready · AI voice first, browser fallback if unavailable`}
-        {status === "loading" && <><LoaderCircle className="loading-spinner" size={14} /> Generating teacher voice…</>}
-        {status === "unsupported" && fallbackReason}
-        {status === "speaking" && `${label} is speaking${source === "browser" ? ` · browser voice fallback${fallbackReason ? ` · ${fallbackReason}` : ""}` : " · Fish Audio AI voice"}`}
+      <p
+        className="voice-status"
+        role={status === "error" ? "alert" : "status"}
+        aria-live={status === "error" ? "assertive" : "polite"}
+      >
+        {status === "ready" && `${label} ready · Fish Audio only · ${playbackRate}× speed`}
+        {(status === "loading" || preloading) && <><LoaderCircle className="loading-spinner" size={14} /> Preparing Fish Audio voice…</>}
+        {status === "speaking" && `${label} is speaking · Fish Audio · ${playbackRate}× speed`}
         {status === "paused" && `${label} paused`}
-        {status === "fallback" && `${fallbackReason || "Using browser speech synthesis."}${source === "browser" ? " Browser voice is active." : ""}`}
-        {status === "error" && "Speech could not be played. Try replaying."}
+        {status === "error" && (errorMessage || "Fish Audio could not complete playback. Retry Fish Audio.")}
       </p>
     </section>
   );
